@@ -1,0 +1,152 @@
+openapi: 3.1.0
+info:
+  title: OPR coordinator sign-in Worker
+  version: 1.0.0
+  description: |
+    Stateless GitHub sign-in broker for the Quarto peer-review extension.
+    The flow and client-side rules are in API.md; this file covers only the
+    Worker's HTTP surface.
+servers:
+  - url: https://opr.feverest.workers.dev
+
+paths:
+  /callback:
+    get:
+      summary: OAuth redirect target (called by GitHub, not by the site)
+      description: |
+        Checks that the origin of `return_to` in `state` is listed in the
+        repo's `.github/peer-review.json`, then redirects there with the code
+        and an HMAC ticket binding the code to `repo` + `repo_id`.
+      parameters:
+        - name: state
+          in: query
+          required: true
+          description: base64url (no padding) of the UTF-8 JSON in the State schema.
+          schema: { type: string, maxLength: 4096 }
+        - name: code
+          in: query
+          required: false
+          schema: { type: string, maxLength: 256 }
+        - name: error
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "302":
+          description: |
+            Redirect to `return_to`, adding either
+            `pr_code`, `pr_state`, `pr_ticket` (success) or
+            `pr_error`, `pr_state` (user cancelled, or no code).
+          headers:
+            Location: { schema: { type: string, format: uri } }
+        "400":
+          description: Missing, malformed or invalid state, or invalid return URL.
+          content: { text/plain: { schema: { type: string } } }
+        "403":
+          description: Origin of `return_to` isn't listed in the repo's config file.
+          content: { text/plain: { schema: { type: string } } }
+
+  /token:
+    options:
+      summary: CORS preflight
+      responses:
+        "204":
+          description: Allowed. `Access-Control-Allow-Origin` is `*`.
+    post:
+      summary: Exchange a code and ticket for a single-repo token
+      description: |
+        The `Origin` request header must be listed in the repo's
+        `.github/peer-review.json`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TokenRequest" }
+      responses:
+        "200":
+          description: Token limited to `repo`. No refresh token.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "400":
+          description: |
+            `invalid_json`, `invalid_request`, `exchange_failed`, or an error
+            passed through from GitHub (for example `bad_verification_code`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "403":
+          description: "`invalid_ticket`, `origin_not_declared` or `scope_check_failed`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "405":
+          description: "`method_not_allowed`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "502":
+          description: "`bad_gateway`: couldn't reach GitHub."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+components:
+  schemas:
+    Repo:
+      type: string
+      description: owner/name. Neither part may be "." or "..".
+      pattern: '^(?!\.{1,2}/)[A-Za-z0-9_.-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$'
+      examples: ["alice/my-book"]
+    RepoId:
+      type: integer
+      minimum: 1
+      description: Numeric repository id from GET /repos/{owner}/{name}.
+    State:
+      type: object
+      required: [repo, repo_id, return_to, nonce]
+      properties:
+        repo: { $ref: "#/components/schemas/Repo" }
+        repo_id: { $ref: "#/components/schemas/RepoId" }
+        return_to:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: https, or http on localhost or 127.0.0.1. No credentials.
+        nonce:
+          type: string
+          description: Checked by the page, not the Worker.
+    TokenRequest:
+      type: object
+      required: [code, code_verifier, repo, repo_id, ticket]
+      properties:
+        code: { type: string, minLength: 1, maxLength: 256 }
+        code_verifier: { type: string, minLength: 1, maxLength: 256 }
+        repo: { $ref: "#/components/schemas/Repo" }
+        repo_id: { $ref: "#/components/schemas/RepoId" }
+        ticket: { type: string, minLength: 1, maxLength: 128 }
+    TokenResponse:
+      type: object
+      required: [access_token, token_type, repo, repo_id]
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, examples: ["bearer"] }
+        expires_in: { type: integer, examples: [28800] }
+        repo: { $ref: "#/components/schemas/Repo" }
+        repo_id: { $ref: "#/components/schemas/RepoId" }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          examples:
+            - invalid_json
+            - invalid_request
+            - invalid_ticket
+            - origin_not_declared
+            - scope_check_failed
+            - bad_verification_code
+            - exchange_failed
+            - bad_gateway
+        error_description: { type: string }
