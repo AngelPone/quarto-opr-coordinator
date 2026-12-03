@@ -21,6 +21,7 @@ beforeEach(() => {
     exchange: { access_token: "ghu_token", token_type: "bearer", expires_in: 28800, refresh_token: "ghr_x" },
     installations: [{ id: 1 }],
     repos: { 1: { total_count: 1, repositories: [{ id: REPO_ID, full_name: REPO }] } },
+    repoInfo: { [REPO]: { id: REPO_ID, full_name: REPO, private: false } },
     calls: [],
   };
   globalThis.fetch = async (input, init = {}) => {
@@ -38,6 +39,11 @@ beforeEach(() => {
     }
     const inst = /^https:\/\/api\.github\.com\/user\/installations\/(\d+)\/repositories/.exec(url);
     if (inst) return Response.json(gh.repos[inst[1]] || { total_count: 0, repositories: [] });
+    const repoMeta = /^https:\/\/api\.github\.com\/repos\/([^/]+\/[^/]+)$/.exec(url);
+    if (repoMeta) {
+      const info = gh.repoInfo[repoMeta[1].toLowerCase()];
+      return info ? Response.json(info) : new Response("404", { status: 404 });
+    }
     if (url === `https://api.github.com/applications/${env.GITHUB_CLIENT_ID}/token`) {
       return new Response(null, { status: 204 });
     }
@@ -182,10 +188,30 @@ test("token: GitHub exchange errors are passed through", async () => {
   assert.deepEqual(await res.json(), { error: "bad_verification_code", error_description: "expired" });
 });
 
-// The scope check: anything other than "exactly the one expected repo" is
-// refused and the token revoked.
+test("token: outside reviewer (no user installations) succeeds for matching public repo", async () => {
+  gh.installations = [];
+  const res = await token(await tokenBody());
+  assert.equal(res.status, 200);
+  const j = await res.json();
+  assert.equal(j.access_token, "ghu_token");
+  assert.equal(j.repo, REPO);
+  assert.equal(j.repo_id, REPO_ID);
+});
+
+test("token: outside reviewer with empty installation succeeds for matching public repo", async () => {
+  gh.installations = [{ id: 9 }];
+  gh.repos[9] = { total_count: 0, repositories: [] };
+  const res = await token(await tokenBody());
+  assert.equal(res.status, 200);
+});
+
+// The scope check: anything other than the one expected repo (or 0 reachable
+// installations for a matching public repo) is refused and the token revoked.
 const scopeCases = {
-  "no installations": () => { gh.installations = []; },
+  "no installations and repo not found": () => { gh.installations = []; delete gh.repoInfo[REPO]; },
+  "no installations and private repo": () => { gh.installations = []; gh.repoInfo[REPO].private = true; },
+  "no installations and wrong repo id": () => { gh.installations = []; gh.repoInfo[REPO].id = 43; },
+  "no installations and wrong repo name": () => { gh.installations = []; gh.repoInfo[REPO].full_name = "alice/other"; },
   "too many installations": () => { gh.installations = Array.from({ length: 21 }, (_, i) => ({ id: i + 1 })); },
   "two repos in one installation": () => { gh.repos[1] = { total_count: 2, repositories: [{ id: REPO_ID, full_name: REPO }, { id: 7, full_name: "alice/x" }] }; },
   "a second installation": () => { gh.installations.push({ id: 2 }); gh.repos[2] = { total_count: 1, repositories: [{ id: 7, full_name: "bob/y" }] }; },

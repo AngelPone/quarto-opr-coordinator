@@ -340,9 +340,11 @@ export async function gql(token, query, variables) {
 - **Not yet verified:** a live sign-in end to end, the token being confined
   to one repo, and `scope_check_failed` with revocation when the app isn't
   installed. These are the brief's must-pass checks 1–3.
-- **Open: reviewers who aren't collaborators.** The scope check uses
-  `GET /user/installations`, which according to GitHub's documentation
-  lists only installations the user has *explicit* access to. A reviewer
-  with no role on the repo might therefore always get `scope_check_failed`,
-  even though anyone can open a discussion on a public repo. Test this with a
-  second GitHub account before relying on outside reviewers.
+- **Reviewers who aren't collaborators:** `GET /user/installations` only
+  lists installations the user has explicit access to, so outside reviewers on
+  a public repo see 0 repositories there. When `total === 0` (meaning the
+  token reaches none of the reviewer's own installations), the scope check
+  confirms via `GET /repos/<repo>` that the target is a public repository
+  matching `repo` and `repo_id`. Any unexpected repository under
+  `GET /user/installations` still fails with `scope_check_failed` and revokes
+  the token.
