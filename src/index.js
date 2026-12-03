@@ -122,14 +122,19 @@ const gh = (path, token) =>
     },
   });
 
-// True only if the token can reach exactly one repository and it is the
-// expected one. Fails closed on any error or surprise.
+// True only if the token cannot reach any repository other than the expected
+// one. Collaborators see the target repo under GET /user/installations
+// (total === 1 && matched === 1). Outside reviewers on a public repo have no
+// explicit role on the installation, so GET /user/installations lists 0 repos
+// for them; in that case confirm via GET /repos/<repo> that the target is a
+// public repository matching repo and repoId. Fails closed on any error or
+// unexpected repository.
 async function tokenScopedTo(token, repo, repoId) {
   try {
     const res = await gh("/user/installations?per_page=100", token);
     if (!res.ok) return false;
     const { installations = [] } = await res.json();
-    if (installations.length === 0 || installations.length > MAX_INSTALLATIONS) {
+    if (installations.length > MAX_INSTALLATIONS) {
       return false;
     }
     const pages = await Promise.all(
@@ -150,7 +155,18 @@ async function tokenScopedTo(token, repo, repoId) {
         }
       }
     }
-    return total === 1 && matched === 1;
+    if (total === 1 && matched === 1) return true;
+    if (total === 0) {
+      const repoRes = await gh(`/repos/${repo}`, token);
+      if (!repoRes.ok) return false;
+      const r = await repoRes.json();
+      return (
+        r.private === false &&
+        r.id === repoId &&
+        String(r.full_name).toLowerCase() === repo.toLowerCase()
+      );
+    }
+    return false;
   } catch {
     return false;
   }
