@@ -93,6 +93,30 @@ test("preflight allows any origin", async () => {
   assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
 });
 
+test("login redirects to GitHub with Worker's own client_id and validates state/PKCE/origin", async () => {
+  const st = state();
+  const challenge = "a".repeat(43);
+  const res = await call(`/login?state=${st}&code_challenge=${challenge}&code_challenge_method=S256`);
+  assert.equal(res.status, 302);
+  const loc = new URL(res.headers.get("Location"));
+  assert.equal(loc.origin + loc.pathname, "https://github.com/login/oauth/authorize");
+  assert.equal(loc.searchParams.get("client_id"), env.GITHUB_CLIENT_ID);
+  assert.equal(loc.searchParams.get("redirect_uri"), `${W}/callback`);
+  assert.equal(loc.searchParams.get("state"), st);
+  assert.equal(loc.searchParams.get("code_challenge"), challenge);
+  assert.equal(loc.searchParams.get("code_challenge_method"), "S256");
+  assert.equal(loc.searchParams.get("allow_signup"), "true");
+
+  // Unlisted origin is refused before redirecting to GitHub
+  const badOrigin = await call(`/login?state=${state({ return_to: "https://evil.example/" })}&code_challenge=${challenge}&code_challenge_method=S256`);
+  assert.equal(badOrigin.status, 403);
+
+  // Missing or invalid PKCE challenge is refused
+  assert.equal((await call(`/login?state=${st}`)).status, 400);
+  assert.equal((await call(`/login?state=${st}&code_challenge=short&code_challenge_method=S256`)).status, 400);
+  assert.equal((await call(`/login?state=${st}&code_challenge=${challenge}&code_challenge_method=plain`)).status, 400);
+});
+
 test("callback redirects to a listed origin with code, state and ticket", async () => {
   const st = state();
   const res = await callback(st);

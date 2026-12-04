@@ -1,5 +1,6 @@
 // Stateless GitHub sign-in broker for the Quarto peer-review extension.
 //
+//   GET  /login      Validates state/origin and redirects to GitHub using this Worker's GITHUB_CLIENT_ID
 //   GET  /callback   GitHub redirects here; validated bounce back to the site
 //   POST /token      { code, code_verifier, repo, repo_id, ticket } -> token (+ optional anon_pass)
 //   POST /anon/pass  Bearer <access_token> + { repo, repoId } -> { anon_pass, expires }
@@ -268,41 +269,81 @@ async function revoke(env, token) {
   } catch { /* best effort */ }
 }
 
-// ---- GET /callback ---------------------------------------------------------
+// ---- GET /login & GET /callback --------------------------------------------
 
-async function handleCallback(url, env) {
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
+
+async function parseAndValidateState(url) {
   const stateRaw = url.searchParams.get("state");
-  if (!isStr(stateRaw, 4096)) return text("Missing state.", 400);
+  if (!isStr(stateRaw, 4096)) return { error: text("Missing state.", 400) };
 
   let state;
   try {
     state = JSON.parse(new TextDecoder().decode(fromB64u(stateRaw)));
   } catch {
-    return text("Malformed state.", 400);
+    return { error: text("Malformed state.", 400) };
   }
 
   const { repo, repo_id: repoId, return_to: returnTo } = state || {};
   if (!isStr(repo, 201) || !REPO_RE.test(repo) || !isRepoId(repoId) || !isStr(returnTo)) {
-    return text("Invalid state.", 400);
+    return { error: text("Invalid state.", 400) };
   }
 
   let dest;
   try {
     dest = new URL(returnTo);
   } catch {
-    return text("Invalid return URL.", 400);
+    return { error: text("Invalid return URL.", 400) };
   }
   if (!okScheme(dest) || dest.username || dest.password) {
-    return text("Invalid return URL.", 400);
+    return { error: text("Invalid return URL.", 400) };
   }
 
   const origins = await declaredOrigins(repo);
   if (!origins.includes(dest.origin)) {
-    return text(
-      `${dest.origin} is not listed in ${CONFIG_PATH} of ${repo}. Sign-in refused.`,
-      403,
-    );
+    return {
+      error: text(
+        `${dest.origin} is not listed in ${CONFIG_PATH} of ${repo}. Sign-in refused.`,
+        403,
+      ),
+    };
   }
+
+  return { stateRaw, repo, repoId, dest };
+}
+
+async function handleLogin(url, env) {
+  const parsed = await parseAndValidateState(url);
+  if (parsed.error) return parsed.error;
+
+  const challenge = url.searchParams.get("code_challenge");
+  const method = url.searchParams.get("code_challenge_method") || "S256";
+  if (!isStr(challenge, 128) || !PKCE_CHALLENGE_RE.test(challenge) || method !== "S256") {
+    return text("Invalid PKCE code_challenge.", 400);
+  }
+
+  const auth = new URL("https://github.com/login/oauth/authorize");
+  auth.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
+  auth.searchParams.set("redirect_uri", `${url.origin}/callback`);
+  auth.searchParams.set("state", parsed.stateRaw);
+  auth.searchParams.set("code_challenge", challenge);
+  auth.searchParams.set("code_challenge_method", "S256");
+  auth.searchParams.set("allow_signup", "true");
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: auth.toString(),
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+async function handleCallback(url, env) {
+  const parsed = await parseAndValidateState(url);
+  if (parsed.error) return parsed.error;
+  const { stateRaw, repo, repoId, dest } = parsed;
 
   const code = url.searchParams.get("code");
   const error = url.searchParams.get("error");
@@ -497,6 +538,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/login" && request.method === "GET") {
+      return handleLogin(url, env);
+    }
     if (url.pathname === "/callback" && request.method === "GET") {
       return handleCallback(url, env);
     }
